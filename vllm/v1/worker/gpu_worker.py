@@ -651,6 +651,14 @@ class Worker(WorkerBase):
             from vllm.distributed.pp_transport import create_pp_transport
 
             self._pp_transport = create_pp_transport(self.vllm_config, persistent)
+            # The same on every rank of this PP chain.
+            pp_handler = self.model_runner.pp_handler
+            if (
+                self._pp_transport is not None
+                and pp_handler is not None
+                and envs.VLLM_PP_SAMPLED_COPY_ENGINE
+            ):
+                pp_handler.use_copy_engines()
 
         if has_ec_transfer():
             get_ec_transfer().start_worker_services()

@@ -1291,6 +1291,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             outputs = self.pp_handler.get_prev_sampled_outputs()
             if outputs is not None:
                 self.postprocess_sampled(**outputs)
+                self.pp_handler.release_prev_sampled_outputs()
 
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
         for new_req_data in scheduler_output.scheduled_new_reqs:
@@ -2310,6 +2311,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_sampled,
                 num_rejected,
                 input_batch,
+                with_drafts=self.num_speculative_steps > 0 and num_spec_tokens > 0,
             )
 
         assert self.prompt_logprobs_worker is not None

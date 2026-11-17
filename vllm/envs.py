@@ -131,6 +131,7 @@ if TYPE_CHECKING:
     VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
     VLLM_SKIP_P2P_CHECK: bool = True
     VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine"] = "auto"
+    VLLM_PP_SAMPLED_COPY_ENGINE: bool = True
     VLLM_DISABLED_KERNELS: list[str] = []
     VLLM_USE_HW_AGNOSTIC: bool = False
     VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE: bool = True
@@ -1295,6 +1296,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # on ROCm it keeps NCCL.
     "VLLM_PP_TRANSPORT": env_with_choices(
         "VLLM_PP_TRANSPORT", "auto", ["auto", "nccl", "copy_engine"]
+    ),
+    # When the PP transport uses copy engines, also broadcast the last PP
+    # rank's sampled results over them instead of NCCL. Set to 0 to use NCCL.
+    "VLLM_PP_SAMPLED_COPY_ENGINE": lambda: bool(
+        int(os.getenv("VLLM_PP_SAMPLED_COPY_ENGINE", "1"))
     ),
     # List of quantization kernels that should be disabled, used for testing
     # and performance comparisons. Currently only affects MPLinearKernel
@@ -2547,6 +2553,7 @@ def compile_factors() -> dict[str, object]:
     ignored_factors: set[str] = {
         "MAX_JOBS",
         "VLLM_PP_TRANSPORT",
+        "VLLM_PP_SAMPLED_COPY_ENGINE",
         "VLLM_TRITON_JIT_WARMUP_NUM_THREADS",
         "VLLM_RPC_BASE_PATH",
         "VLLM_USE_MODELSCOPE",

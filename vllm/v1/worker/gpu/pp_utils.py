@@ -4,16 +4,25 @@
 
 from collections import deque
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 
 import vllm.envs as envs
 from vllm.distributed.parallel_state import get_pp_group
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.input_batch import InputBatch
+
+if TYPE_CHECKING:
+    from vllm.distributed.pp_transport.copy_engine_broadcast import (
+        CopyEngineBroadcast,
+    )
+
+logger = init_logger(__name__)
 
 PP_POSITIONS_KEY = "pp_positions"
 
@@ -22,7 +31,8 @@ PP_POSITIONS_KEY = "pp_positions"
 class PendingRecv:
     """Per-step slot data for a deferred postprocess on the main stream."""
 
-    event: torch.cuda.Event
+    # The NCCL receive's completion (None over copy engines).
+    event: torch.cuda.Event | None
 
     sampled_tokens: torch.Tensor  # [num_reqs, sample_len]
     num_sampled: torch.Tensor  # [num_reqs]
@@ -35,6 +45,8 @@ class PendingRecv:
     # detect requests aborted since then.
     gen_at_receive_np: np.ndarray  # [num_reqs]
     draft_tokens: torch.Tensor | None = None  # [num_reqs, num_speculative_steps]
+    # The broadcast's sequence number over copy engines.
+    copy_engine_seq: int | None = None
 
 
 def compute_need_sampled_mask(input_batch: InputBatch) -> np.ndarray | None:
@@ -61,13 +73,15 @@ class PPHandler:
 
     Uses a dedicated NCCL communicator (sibling of the PP `device_group`)
     for the broadcast so it does not serialize on the wire with the
-    inter-stage hidden-state p2p send/recv ops.
+    inter-stage hidden-state p2p send/recv ops, or copy engines after
+    `use_copy_engines`.
     """
 
     def __init__(
         self, max_num_reqs: int, num_speculative_steps: int, device: torch.device
     ):
         self.is_last_rank = get_pp_group().is_last_rank
+        self.max_num_reqs = max_num_reqs
         self.last_rank = get_pp_group().last_rank
         self.max_sample_len = num_speculative_steps + 1
         self.num_speculative_steps = num_speculative_steps
@@ -98,6 +112,10 @@ class PPHandler:
         )
         # Whether sampled tokens were broadcast this step.
         self.sampled_tokens_broadcast = False
+        # The copy-engine broadcast, if used instead of NCCL.
+        self.copy_engines: CopyEngineBroadcast | None = None
+        # The copy-engine broadcast whose outputs are being applied.
+        self.copy_engine_seq_to_release: int | None = None
         # Aux hidden states taken by earlier stages, and by this non-last stage.
         self.upstream_aux_keys: tuple[str, ...] = ()
         self.local_aux_keys: tuple[str, ...] = ()
@@ -105,6 +123,27 @@ class PPHandler:
         # Whether positions depend on encoder outputs, which only the first
         # stage has, so later stages use the first stage's positions.
         self.relay_positions = False
+
+    def use_copy_engines(self) -> None:
+        """Collective over the PP, TP and PCP groups: broadcast sampled results
+        over copy engines instead of NCCL, if every rank can."""
+        from vllm.distributed.pp_transport.copy_engine import CopyEngineUnavailable
+        from vllm.distributed.pp_transport.copy_engine_broadcast import (
+            CopyEngineBroadcast,
+        )
+
+        try:
+            self.copy_engines = CopyEngineBroadcast(
+                get_pp_group(),
+                self.max_num_reqs,
+                self.max_sample_len,
+                self.num_speculative_steps,
+                depth=get_pp_group().world_size,
+            )
+        except CopyEngineUnavailable as e:
+            logger.info_once("PP sampled-result broadcast: NCCL (%s)", e)
+            return
+        logger.info_once("PP sampled-result broadcast: copy engines")
 
     def on_req_idx_freed(self, req_idx: int) -> None:
         self.req_idx_gen_np[req_idx] += 1
@@ -231,12 +270,21 @@ class PPHandler:
         if exclude_mask.any():
             if exclude_mask.all():
                 # No states require update anymore.
+                if slot.copy_engine_seq is not None:
+                    assert self.copy_engines is not None
+                    self.copy_engines.release(self.main_stream, slot.copy_engine_seq)
                 return None
             # Filter excluded request indices.
             idx_mapping_np = np.where(exclude_mask, -1, slot.idx_mapping_np)
             idx_mapping = async_tensor_h2d(idx_mapping_np, device=self.device)
 
-        self.main_stream.wait_event(slot.event)
+        if slot.copy_engine_seq is None:
+            assert slot.event is not None
+            self.main_stream.wait_event(slot.event)
+        else:
+            assert self.copy_engines is not None
+            self.copy_engines.wait(self.main_stream, slot.copy_engine_seq)
+            self.copy_engine_seq_to_release = slot.copy_engine_seq
         return dict(
             sampled_tokens=slot.sampled_tokens,
             num_sampled=slot.num_sampled,
@@ -245,10 +293,20 @@ class PPHandler:
             draft_tokens=slot.draft_tokens,
         )
 
+    def release_prev_sampled_outputs(self) -> None:
+        """Call once the outputs from `get_prev_sampled_outputs` are applied
+        (queued on the main stream), so the last rank can reuse their slot."""
+        if (seq := self.copy_engine_seq_to_release) is not None:
+            assert self.copy_engines is not None
+            self.copy_engines.release(self.main_stream, seq)
+            self.copy_engine_seq_to_release = None
+
     def broadcast_drafts(self, draft_tokens: torch.Tensor) -> None:
         """Broadcast draft proposals so non-last ranks can embed real token ids."""
         assert self.is_last_rank
-        if self.sampled_tokens_broadcast:
+        if self.sampled_tokens_broadcast and self.copy_engines is not None:
+            self.copy_engines.send_drafts(draft_tokens)
+        elif self.sampled_tokens_broadcast:
             with torch.cuda.stream(self.broadcast_stream):
                 self.broadcast_stream.wait_stream(self.main_stream)
                 torch.distributed.broadcast(
@@ -271,9 +329,28 @@ class PPHandler:
         gen_at_receive_np = self.req_idx_gen_np[input_batch.idx_mapping_np]
 
         num_reqs = input_batch.num_reqs
+        sample_len = self._sample_len(input_batch)
+        if self.copy_engines is not None:
+            seq, sampled_tokens, combined, draft_tokens = self.copy_engines.recv(
+                num_reqs, sample_len, recv_drafts
+            )
+            num_sampled, num_rejected = combined.unbind(dim=0)
+            self.queue[-1] = PendingRecv(
+                None,
+                sampled_tokens,
+                num_sampled,
+                num_rejected,
+                input_batch.idx_mapping,
+                input_batch.idx_mapping_np,
+                need_sampled_mask,
+                gen_at_receive_np,
+                draft_tokens,
+                seq,
+            )
+            return bool(need_sampled_mask.all())
+
         with torch.cuda.stream(self.broadcast_stream):
             self.broadcast_stream.wait_stream(self.main_stream)
-            sample_len = self._sample_len(input_batch)
             sampled_tokens = torch.empty(
                 num_reqs, sample_len, dtype=torch.int64, device=self.device
             )
@@ -319,7 +396,10 @@ class PPHandler:
         num_sampled: torch.Tensor,
         num_rejected: torch.Tensor,
         input_batch: InputBatch,
+        with_drafts: bool,
     ) -> None:
+        """`with_drafts` must match whether `broadcast_drafts` is called for this
+        step."""
         assert self.is_last_rank
         if compute_need_sampled_mask(input_batch) is None:
             # No request needs sampled outputs for a subsequent decode step.
@@ -327,15 +407,20 @@ class PPHandler:
             return
 
         assert sampled_token_ids.dtype == torch.int64
+        # receive() expects the same width on the other ranks.
+        assert sampled_token_ids.shape[-1] == self._sample_len(input_batch)
         self.sampled_tokens_broadcast = True
+        if self.copy_engines is not None:
+            self.copy_engines.send(
+                sampled_token_ids, num_sampled, num_rejected, with_drafts
+            )
+            return
 
         if current_platform.is_xpu():
             self.main_stream.synchronize()
 
         with torch.cuda.stream(self.broadcast_stream):
             self.broadcast_stream.wait_stream(self.main_stream)
-            # receive() allocates the same width on the other ranks.
-            assert sampled_token_ids.shape[-1] == self._sample_len(input_batch)
             torch.distributed.broadcast(
                 sampled_token_ids.contiguous(),
                 src=self.last_rank,
