@@ -79,6 +79,11 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         # future cache miss, so opt out of the producer-role default.
         return False
 
+    @property
+    def has_unordered_loads(self) -> bool:
+        # Loads wait for the compute stream before writing to the device.
+        return False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
