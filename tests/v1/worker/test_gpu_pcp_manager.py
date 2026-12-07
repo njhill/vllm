@@ -16,6 +16,8 @@ from vllm.platforms import current_platform
 from vllm.utils.platform_utils import is_uva_available
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.attention.ops import pcp as attention_pcp
+from vllm.v1.worker.cpu import buffer_utils as cpu_buffer_utils
+from vllm.v1.worker.gpu import buffer_utils
 from vllm.v1.worker.gpu import cp_utils as gpu_cp_utils
 from vllm.v1.worker.gpu import pcp_manager as pcp_manager_module
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -25,11 +27,9 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
 
-def _copy_to_cpu(value, device=None, dtype=None, out=None):
-    tensor = torch.from_numpy(value) if isinstance(value, np.ndarray) else value
-    if out is not None:
-        return out.copy_(tensor)
-    return tensor
+def _stage_on_cpu(monkeypatch):
+    # Keep CPU-device uploads on the CPU, as the CPU backend does.
+    monkeypatch.setattr(buffer_utils, "UvaBuffer", cpu_buffer_utils.UvaBuffer)
 
 
 def _make_config(cudagraph_mode: CUDAGraphMode):
@@ -104,6 +104,7 @@ def test_validate_config_dcp_for_dspark(draft_uses_mla, dcp_size):
 
 
 def test_sharded_decode_piecewise_graph_padding(monkeypatch):
+    _stage_on_cpu(monkeypatch)
     manager = PCPManager(
         pcp_world_size=2,
         pcp_rank=0,
@@ -111,7 +112,6 @@ def test_sharded_decode_piecewise_graph_padding(monkeypatch):
         shard_decode_requests=True,
         dcp_world_size=1,
     )
-    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
 
     segments_by_rank, per_rank_num_tokens = manager._build_batch_layout(
         num_scheduled_tokens=np.ones(3, dtype=np.int32),
@@ -211,6 +211,7 @@ def test_num_tokens_for_dispatch_uses_largest_pcp_rank(
 
 
 def test_graph_padding_cannot_be_smaller_than_largest_pcp_rank(monkeypatch):
+    _stage_on_cpu(monkeypatch)
     manager = PCPManager(
         pcp_world_size=2,
         pcp_rank=0,
@@ -218,7 +219,6 @@ def test_graph_padding_cannot_be_smaller_than_largest_pcp_rank(monkeypatch):
         shard_decode_requests=True,
         dcp_world_size=1,
     )
-    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
 
     with pytest.raises(ValueError, match="smaller than the largest rank-local batch"):
         manager._build_batch_layout(
@@ -536,6 +536,7 @@ def test_prefill_partitioning_is_preserved_with_sharded_decode():
 
 
 def test_sharded_decode_layout_selects_owner_kv_for_replication(monkeypatch):
+    _stage_on_cpu(monkeypatch)
     manager = PCPManager(
         pcp_world_size=2,
         pcp_rank=0,
@@ -543,7 +544,6 @@ def test_sharded_decode_layout_selects_owner_kv_for_replication(monkeypatch):
         shard_decode_requests=True,
         dcp_world_size=1,
     )
-    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
     manager._build_batch_layout(
         num_scheduled_tokens=np.array([1, 1, 1], dtype=np.int32),
         num_computed_tokens=np.array([16, 16, 16], dtype=np.int32),

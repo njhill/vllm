@@ -11,11 +11,9 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.utils.platform_utils import is_uva_available
-from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.worker.gpu.block_table import BlockTables
-from vllm.v1.worker.gpu.buffer_utils import SmMetadataCopy
+from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
@@ -75,7 +73,6 @@ class PCPManager:
         dcp_rank: int = 0,
         cp_interleave: int = 1,
         moe_gathers_tokens: bool = False,
-        max_concurrency: int = 2,
     ) -> None:
         self.pcp_world_size = pcp_world_size
         self.pcp_rank = pcp_rank
@@ -108,48 +105,17 @@ class PCPManager:
         )
         self._max_num_local_reqs = max_num_local_reqs
         self._max_num_tokens = max_num_tokens
-        self._hidden_restore_idx_copy: SmMetadataCopy | None = None
-        self._padded_gather_idx_copy: SmMetadataCopy | None = None
-        self._gathered_kv_write_mask_copy: SmMetadataCopy | None = None
-        self._query_start_loc_copy: SmMetadataCopy | None = None
-        self._idx_mapping_copy: SmMetadataCopy | None = None
-        self._moe_is_padding_copy: SmMetadataCopy | None = None
-        if device.type == "cuda" and current_platform.is_cuda() and is_uva_available():
-            num_tokens = max_num_tokens or 1
-            num_reqs = max_num_local_reqs or 1
-            self._hidden_restore_idx_copy = SmMetadataCopy(
-                num_tokens, torch.int64, max_concurrency
-            )
-            self._padded_gather_idx_copy = SmMetadataCopy(
-                num_tokens * pcp_world_size, torch.int64, max_concurrency
-            )
-            self._gathered_kv_write_mask_copy = SmMetadataCopy(
-                num_tokens * pcp_world_size, torch.bool, max_concurrency
-            )
-            self._query_start_loc_copy = SmMetadataCopy(
-                num_reqs + 1, torch.int32, max_concurrency
-            )
-            self._idx_mapping_copy = SmMetadataCopy(
-                num_reqs, torch.int64, max_concurrency
-            )
-            if self._moe_is_padding is not None:
-                self._moe_is_padding_copy = SmMetadataCopy(
-                    num_tokens * pcp_world_size, torch.bool, max_concurrency
-                )
-        self.set_block_tables(block_tables)
 
-    def _copy_metadata(
-        self,
-        x: np.ndarray,
-        copier: SmMetadataCopy | None,
-        out: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if copier is None:
-            return async_tensor_h2d(x, device=self.device, out=out)
-        if out is None:
-            out = torch.empty_like(torch.from_numpy(x), device=self.device)
-        copier.copy(x, out)
-        return out
+        num_tokens = max_num_tokens or 1
+        num_gathered = num_tokens * pcp_world_size
+        num_reqs = max_num_local_reqs or 1
+        self._hidden_restore_idx_pool = UvaBufferPool(num_tokens, torch.int64)
+        self._padded_gather_idx_pool = UvaBufferPool(num_gathered, torch.int64)
+        self._gathered_kv_write_mask_pool = UvaBufferPool(num_gathered, torch.bool)
+        self._query_start_loc_pool = UvaBufferPool(num_reqs + 1, torch.int32)
+        self._idx_mapping_pool = UvaBufferPool(num_reqs, torch.int64)
+        self._moe_is_padding_pool = UvaBufferPool(num_gathered, torch.bool)
+        self.set_block_tables(block_tables)
 
     def set_block_tables(self, block_tables: BlockTables | None) -> None:
         """Attach the KV block tables, which only exist after KV cache init."""
@@ -450,14 +416,14 @@ class PCPManager:
                     dtype=np.int64,
                 )
 
-        self._hidden_restore_idx = self._copy_metadata(
-            hidden_restore_idx, self._hidden_restore_idx_copy
+        self._hidden_restore_idx = self._hidden_restore_idx_pool.copy_to_gpu(
+            hidden_restore_idx
         )
-        self._padded_gather_idx = self._copy_metadata(
-            padded_gather_idx, self._padded_gather_idx_copy
+        self._padded_gather_idx = self._padded_gather_idx_pool.copy_to_gpu(
+            padded_gather_idx
         )
-        self._gathered_kv_write_mask = self._copy_metadata(
-            gathered_kv_write_mask, self._gathered_kv_write_mask_copy
+        self._gathered_kv_write_mask = self._gathered_kv_write_mask_pool.copy_to_gpu(
+            gathered_kv_write_mask
         )
         return segments_by_rank, per_rank_num_tokens
 
@@ -635,17 +601,15 @@ class PCPManager:
         local_query_start_loc_out = local_query_start_loc_np[1 : num_local_reqs + 1]
         np.cumsum(local_num_scheduled_tokens, out=local_query_start_loc_out)
         local_query_start_loc_np[num_local_reqs + 1 :] = num_local_tokens
-        self._copy_metadata(
-            local_query_start_loc_np,
-            self._query_start_loc_copy,
-            out=input_buffers.query_start_loc,
+        self._query_start_loc_pool.copy_to_gpu(
+            local_query_start_loc_np, out=input_buffers.query_start_loc
         )
         local_query_start_loc = input_buffers.query_start_loc[
             : num_reqs_after_padding + 1
         ]
 
-        local_to_global_req_idx = self._copy_metadata(
-            local_to_global_req_idx_np, self._idx_mapping_copy
+        local_to_global_req_idx = self._idx_mapping_pool.copy_to_gpu(
+            local_to_global_req_idx_np
         )
         seq_lens = input_buffers.seq_lens[:num_reqs_after_padding]
         real_seq_lens = seq_lens[:num_local_reqs]
@@ -672,10 +636,8 @@ class PCPManager:
         if self._moe_is_padding is not None:
             rows = np.arange(num_local_tokens_padded)
             gathered = rows >= np.array(per_rank_num_tokens)[:, None]
-            is_padding = self._copy_metadata(
-                gathered.ravel(),
-                self._moe_is_padding_copy,
-                out=self._moe_is_padding[: gathered.size],
+            is_padding = self._moe_is_padding_pool.copy_to_gpu(
+                gathered.ravel(), out=self._moe_is_padding[: gathered.size]
             )
 
         total_num_logits = num_local_reqs if num_local_tokens > 0 else 0
@@ -985,5 +947,4 @@ def maybe_build_pcp_manager(
         cp_interleave=parallel_config.cp_kv_cache_interleave_size,
         # Without EP all2all kernels, MoERunner all-gathers PCP tokens to route.
         moe_gathers_tokens=not parallel_config.enable_expert_parallel,
-        max_concurrency=max(2, vllm_config.max_concurrent_batches),
     )

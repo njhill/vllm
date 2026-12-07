@@ -21,8 +21,9 @@ from vllm.config import (
 from vllm.distributed.device_communicators import pynccl_allocator
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.cpu import buffer_utils as cpu_buffer_utils
+from vllm.v1.worker.gpu import buffer_utils, dp_utils
 from vllm.v1.worker.gpu import cudagraph_utils as gpu_cudagraph_utils
-from vllm.v1.worker.gpu import dp_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBuffers
@@ -134,7 +135,7 @@ def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):
     mock_cuda_graph.assert_called_once()
 
 
-def test_piecewise_capture_uses_pcp_dummy_slot_mappings():
+def test_piecewise_capture_uses_pcp_dummy_slot_mappings(monkeypatch):
     num_reqs = 32
     num_tokens = 56
     pcp_world_size = 2
@@ -145,6 +146,8 @@ def test_piecewise_capture_uses_pcp_dummy_slot_mappings():
         input_block_tables=(torch.zeros(num_reqs * 2, 1, dtype=torch.int32),),
         cp_interleave=1,
     )
+    # This test runs on CPU-only CI; stage uploads as the CPU backend does.
+    monkeypatch.setattr(buffer_utils, "UvaBuffer", cpu_buffer_utils.UvaBuffer)
     pcp_manager = PCPManager(
         pcp_world_size=pcp_world_size,
         pcp_rank=0,

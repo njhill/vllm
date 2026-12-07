@@ -29,6 +29,8 @@ _DEFAULT_MAX_CONCURRENCY = 2
 
 # Elements copied per program in `_apply_write_kernel`.
 _WRITE_BLOCK_SIZE = 1024
+# Elements copied per program in `_copy_from_uva_kernel`.
+_COPY_BLOCK_SIZE = 256
 
 # Staged by reference rather than copied; see StagedWriteTensor.stage_write.
 _BUFFER_TYPES = (np.ndarray, array.array)
@@ -90,6 +92,24 @@ class NonUvaBuffer:
         return self._uva[:n].copy_(self.cpu[:n], non_blocking=True)
 
 
+def _copy_from_uva_warmup_inputs(dtype: torch.dtype) -> dict[str, Any]:
+    return dict(
+        grid=(1,),
+        src=TritonWarmupTensor(dtype),
+        dst=TritonWarmupTensor(dtype),
+        n=1,
+        BLOCK_SIZE=_COPY_BLOCK_SIZE,
+    )
+
+
+@triton_kernel_dispatcher_with_warmup(warmup_inputs=_copy_from_uva_warmup_inputs)
+@triton.jit(do_not_specialize=["n"], do_not_specialize_on_alignment=["dst"])
+def _copy_from_uva_kernel(src, dst, n, BLOCK_SIZE: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    values = tl.load(src + offsets, mask=offsets < n, other=0)
+    tl.store(dst + offsets, values, mask=offsets < n)
+
+
 class UvaBufferPool:
     """Preallocate each slot at size, growing its first dimension as needed.
 
@@ -111,6 +131,12 @@ class UvaBufferPool:
         # UVA buffers for concurrency
         self._buffer_cls = UvaBuffer if is_uva_available() else NonUvaBuffer
         self._uva_bufs = [self._buffer_cls(size, dtype) for _ in range(max_concurrency)]
+        # Whether GPU cores can read the staging buffers (not CPU-only backends).
+        self._kernel_copy = (
+            self._buffer_cls is UvaBuffer and not self._uva_bufs[0].uva().is_cpu
+        )
+        if self._kernel_copy:
+            _copy_from_uva_kernel.register_warmup(dtype=dtype)
         # Current buffer index
         self._curr = 0
 
@@ -143,55 +169,17 @@ class UvaBufferPool:
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         uva = self.copy_to_uva(x)
-        # CPU-to-GPU copy
-        return uva.clone() if out is None else out.copy_(uva, non_blocking=True)
-
-
-def _copy_from_uva_warmup_inputs(size: int, dtype: torch.dtype) -> dict[str, Any]:
-    return dict(
-        grid=(triton.cdiv(size, 256),),
-        src=TritonWarmupTensor(dtype),
-        dst=TritonWarmupTensor(dtype),
-        n=size,
-        BLOCK_SIZE=256,
-    )
-
-
-@triton_kernel_dispatcher_with_warmup(warmup_inputs=_copy_from_uva_warmup_inputs)
-@triton.jit(do_not_specialize=["n"], do_not_specialize_on_alignment=["dst"])
-def _copy_from_uva_kernel(src, dst, n, BLOCK_SIZE: tl.constexpr):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    values = tl.load(src + offsets, mask=offsets < n, other=0)
-    tl.store(dst + offsets, values, mask=offsets < n)
-
-
-class SmMetadataCopy:
-    """Copy one-dimensional CPU arrays through coherent UVA using GPU cores.
-
-    Completion events protect pinned staging slots until the kernel reads them.
-    Size the pool for the caller's maximum number of concurrent batches.
-    """
-
-    def __init__(self, size: int, dtype: torch.dtype, max_concurrency: int):
-        assert is_uva_available()
-        self._pool = UvaBufferPool(size, dtype, max_concurrency)
-        self._events: list[torch.Event | None] = [None] * max_concurrency
-        self._slot = 0
-        _copy_from_uva_kernel.register_warmup(size=size, dtype=dtype)
-
-    def copy(self, x: np.ndarray, out: torch.Tensor) -> None:
-        assert x.ndim == out.ndim == 1
-        assert out.is_contiguous()
-        assert out.numel() >= len(x)
-        event = self._events[self._slot]
-        if event is not None and not event.query():
-            event.synchronize()
-        src = self._pool.copy_to_uva(x)
-        _copy_from_uva_kernel[(triton.cdiv(len(x), 256),)](src, out, len(x), 256)
-        if event is None:
-            event = self._events[self._slot] = torch.Event(device=out.device)
-        event.record()
-        self._slot = (self._slot + 1) % len(self._events)
+        if not self._kernel_copy:
+            return uva.clone() if out is None else out.copy_(uva, non_blocking=True)
+        # Not out.copy_(uva): that is a cudaMemcpyAsync, which queues on the copy
+        # engine behind bulk transfers (e.g. KV cache loads); GPU cores don't.
+        if out is None:
+            out = torch.empty_like(uva)
+        assert out.is_contiguous() and out.shape == uva.shape
+        n = uva.numel()
+        grid = (triton.cdiv(n, _COPY_BLOCK_SIZE),)
+        _copy_from_uva_kernel[grid](uva, out, n, _COPY_BLOCK_SIZE)
+        return out
 
 
 class UvaBackedTensor:

@@ -1225,7 +1225,6 @@ def test_pcp_plan_deinterleave_restores_global_order(
     """Gathering block-interleaved shards must restore each request's token order."""
     from vllm.v1.attention.backends.mla.indexer import build_pcp_global_chunk_plan
 
-    monkeypatch.setattr("vllm.v1.attention.backends.mla.indexer.PIN_MEMORY", False)
     monkeypatch.setattr(
         "vllm.v1.attention.backends.mla.indexer.async_tensor_h2d",
         lambda x, device: x.to(device),
@@ -1279,15 +1278,16 @@ def test_pcp_dcp_chunk_uploads_avoid_copy_engine(tmp_path, interleave, num_reqs)
     import json
 
     from vllm.v1.attention.backends.mla.indexer import build_pcp_global_chunk_plan
-    from vllm.v1.worker.gpu.buffer_utils import SmMetadataCopy
+    from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
 
     device = torch.device("cuda")
-    copies = [
-        (SmMetadataCopy(1, torch.int32, 2), SmMetadataCopy(1, torch.int64, 2))
-        for _ in range(3)
-    ]
     reqs = np.arange(num_reqs, dtype=np.int64)
     cases = [rows + step for step in range(5) for rows in (64, 65, 129)]
+    # Deep enough that no staging slot is reused while its reader is queued.
+    copies = [
+        (UvaBufferPool(1, torch.int32, 5), UvaBufferPool(1, torch.int64, 5))
+        for _ in range(3)
+    ]
     expected = []
     for rows in cases:
         plan = build_pcp_global_chunk_plan(
@@ -1447,8 +1447,11 @@ def _check_pcp_dcp_builder_uploads(rank, init_file, trace_dir):
                     torch.profiler.ProfilerActivity.CUDA,
                 ]
             ) as prof:
-                results = [builder.build(0, inputs[i]) for i in (0, 1, 1, 1, 1)]
-                torch.accelerator.synchronize()
+                results = []
+                for i in (0, 1, 1, 1, 1):
+                    results.append(builder.build(0, inputs[i]))
+                    # Like serving, retire each step before staging is reused.
+                    torch.accelerator.synchronize()
             assert results[0].prefill is not None
             assert len(results[0].prefill.chunks) == 1
             assert results[1].prefill is not None

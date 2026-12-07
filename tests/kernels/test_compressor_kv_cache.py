@@ -1672,14 +1672,11 @@ def test_v41_pcp_ring_links_match_request_positions(
         CompressorMetadata,
         CompressorMetadataBuilder,
     )
-    from vllm.v1.worker.gpu import pcp_manager as pcp_manager_module
+    from vllm.v1.worker.cpu import buffer_utils as cpu_buffer_utils
+    from vllm.v1.worker.gpu import buffer_utils
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
-    monkeypatch.setattr(
-        pcp_manager_module,
-        "async_tensor_h2d",
-        lambda array, **kwargs: torch.from_numpy(array),
-    )
+    monkeypatch.setattr(buffer_utils, "UvaBuffer", cpu_buffer_utils.UvaBuffer)
     manager = PCPManager(pcp_size, 0, torch.device("cpu"), shard_decode_requests=True)
     query_start = np.array([0, *np.cumsum(lengths)], dtype=np.int32)
     segments, counts = manager._build_batch_layout(
