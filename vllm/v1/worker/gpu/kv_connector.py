@@ -356,7 +356,9 @@ class ActiveKVConnector(KVConnector):
     def poll(self) -> None:
         try:
             with torch.inference_mode():
-                results = self._get_transfer_results(set())
+                results = self._build_transfer_output(
+                    self.kv_connector.get_transfer_results(set())
+                )
                 if not results.is_empty():
                     # Metadata may also record these completions; the scheduler
                     # needs both in the same output.
@@ -380,11 +382,6 @@ class ActiveKVConnector(KVConnector):
             finished_recving=results.finished_recving or None,
             failed_recving=results.failed_recving,
             invalid_block_ids=self.kv_connector.get_block_ids_with_load_errors(),
-        )
-
-    def _get_transfer_results(self, finished_req_ids: set[str]) -> KVConnectorOutput:
-        return self._build_transfer_output(
-            self.kv_connector.get_transfer_results(finished_req_ids)
         )
 
     def _hold_transfer_results(self, results: KVConnectorOutput) -> None:

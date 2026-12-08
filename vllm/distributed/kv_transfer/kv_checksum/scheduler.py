@@ -285,10 +285,10 @@ class KVChecksumScheduler:
         self,
         request: "Request",
         blocks: "KVCacheBlocks",
-        num_local_computed_tokens: int,
+        num_external_tokens: int,
     ) -> None:
-        """Checksum the blocks a consumer request's load starting this step
-        writes, once it finishes.
+        """Checksum the blocks a consumer request's load of its last
+        `num_external_tokens` tokens, starting this step, writes once it finishes.
 
         Only a load from the producer is checksummed, not one from a cache tier
         (e.g. an offloading connector in a MultiConnector).
@@ -300,12 +300,13 @@ class KVChecksumScheduler:
             return
         self._remote_prefills.discard(request.request_id)
         sources = self._connector.get_external_cache_hit_sources(
-            request, request.num_computed_tokens - num_local_computed_tokens
+            request, num_external_tokens
         )
         if sources.keys() != {CacheHitSource.P2P}:
             return
+        num_tokens = request.num_computed_tokens
         checksum_blocks = self._blocks(
-            blocks, num_local_computed_tokens, request.num_computed_tokens
+            blocks, num_tokens - num_external_tokens, num_tokens
         )
         pending = _Pending(checksum_blocks)
         params = request.kv_transfer_params or {}

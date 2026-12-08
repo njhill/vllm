@@ -16,7 +16,6 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_checksum import checksum
-from vllm.distributed.kv_transfer.kv_checksum import worker as checksum_worker
 from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     MAX_KV_HEADS_PER_LAYER,
     KVChecksumBlocks,
@@ -260,20 +259,6 @@ def test_unsupported_setups_fail_validation(
     else:
         with pytest.raises(ValueError, match=error):
             VllmConfig._validate_kv_checksum(config)  # type: ignore[arg-type]
-
-
-@pytest.mark.cpu_test
-def test_draft_layer_names_handles_missing_attribute(monkeypatch):
-    """_draft_layer_names treats layers without is_draft_layer as non-draft."""
-    layers = {
-        "draft": SimpleNamespace(is_draft_layer=True),
-        "target": SimpleNamespace(is_draft_layer=False),
-        "custom": SimpleNamespace(),
-    }
-    monkeypatch.setattr(
-        checksum_worker, "get_layers_from_vllm_config", lambda cfg, cls: layers
-    )
-    assert checksum_worker._draft_layer_names(SimpleNamespace()) == frozenset({"draft"})
 
 
 @pytest.mark.cpu_test

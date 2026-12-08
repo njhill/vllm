@@ -1667,7 +1667,7 @@ class Scheduler(SchedulerInterface):
                     if self.kv_checksum is not None and not defer_load:
                         blocks = self.kv_cache_manager.get_blocks(request_id)
                         self.kv_checksum.add_recv(
-                            request, blocks, num_new_local_computed_tokens
+                            request, blocks, num_external_computed_tokens
                         )
                     if self.aux_output_connector is not None:
                         self.aux_output_connector.request_loading(
@@ -3634,9 +3634,7 @@ class Scheduler(SchedulerInterface):
             blocks = self.kv_cache_manager.get_blocks(request_id)
             self.connector.update_state_after_alloc(request, blocks, num_tokens)
             if self.kv_checksum is not None:
-                self.kv_checksum.add_recv(
-                    request, blocks, request.num_computed_tokens - num_tokens
-                )
+                self.kv_checksum.add_recv(request, blocks, num_tokens)
             if self.connector_prefix_cache_stats is not None and queries != 0:
                 preempted = request.num_preemptions > 0
                 self.connector_prefix_cache_stats.record(

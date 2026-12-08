@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     MAX_KV_HEADS_PER_LAYER,
     KVChecksumBlocks,
@@ -32,13 +32,13 @@ from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     kv_checksum_enabled,
 )
 from vllm.distributed.kv_transfer.kv_checksum.kernels import layers_checksum
+from vllm.distributed.kv_transfer.kv_connector.utils import draft_layer_names
 from vllm.distributed.parallel_state import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
 from vllm.logger import init_logger
-from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.core.kv_cache_planning import layer_tp_replicas
 from vllm.v1.kv_cache_interface import (
@@ -628,20 +628,7 @@ def create_kv_checksum_worker(
         tp_size=get_tensor_model_parallel_world_size(),
         pp_rank=get_pp_group().rank_in_group,
         uniform_kv_heads=_uniform_kv_heads(vllm_config),
-        draft_layer_names=_draft_layer_names(vllm_config),
-    )
-
-
-def _draft_layer_names(vllm_config: VllmConfig) -> frozenset[str]:
-    """The drafter's KV cache layers, marked when the drafter was loaded."""
-    layers = get_layers_from_vllm_config(
-        vllm_config,
-        AttentionLayerBase,  # type: ignore[type-abstract]
-    )
-    return frozenset(
-        name
-        for name, layer in layers.items()
-        if getattr(layer, "is_draft_layer", False)
+        draft_layer_names=draft_layer_names(vllm_config),
     )
 
 

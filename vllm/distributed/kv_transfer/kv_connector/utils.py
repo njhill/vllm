@@ -102,6 +102,17 @@ def clip_ssm_state_blocks(blocks: list[int], num_spec_blocks: int) -> list[int]:
     return blocks[-1:]
 
 
+def draft_layer_names(vllm_config: VllmConfig) -> frozenset[str]:
+    """Layers of the speculative decoding draft model."""
+    if vllm_config.speculative_config is None:
+        return frozenset()
+    layers = get_layers_from_vllm_config(
+        vllm_config,
+        AttentionLayerBase,  # type: ignore[type-abstract]
+    )
+    return frozenset(name for name, layer in layers.items() if layer.is_draft_layer)
+
+
 def sliding_window_transfer_blocks(group: KVCacheGroup) -> int:
     """The trailing blocks of a group a P/D KV transfer keeps: one more than
     a sliding window spans, as the window need not align with blocks, or 0 to
