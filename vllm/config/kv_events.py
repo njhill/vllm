@@ -76,12 +76,13 @@ class KVEventsConfig(PublisherConfig, _KVEventsToggle):
     """Private address the Rust frontend reads events from, bound in addition
     to `endpoint`. Set from the engine's startup handshake, not by users."""
 
-    snapshot_endpoint: str | None = None
-    """The zmq ROUTER endpoint that serves snapshots of the current KV cache
-    state, so a consumer that starts late can catch up and then follow the live
-    stream. Setting it also adds a publisher identity to every live batch and
-    sends an empty batch every second while idle. See the KV event snapshots
-    docs for the protocol.
+    enable_snapshots: bool = False
+    """If True, a replay request from sequence 0 returns a snapshot of the
+    current KV cache state when that history has left the replay buffer, so a
+    consumer that starts late can catch up and then follow the live stream.
+    Requires `replay_endpoint`. Live sequences then start at 1, every batch
+    carries a publisher identity, and an idle publisher repeats its last
+    sequence every second. See the KV event snapshots docs for the protocol.
     """
 
     snapshot_max_blocks: int = 1_000_000

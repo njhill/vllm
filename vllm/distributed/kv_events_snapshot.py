@@ -3,8 +3,9 @@
 """KV cache snapshots for routers that join a ZMQ KV event stream late.
 
 A router builds its prefix index from KV events, and replay only keeps recent
-batches. A snapshot gives a joining router the publisher's current cache
-state, plus the sequence of the last live batch it covers.
+batches. With snapshots on, a replay request from sequence 0 whose history has
+left the replay buffer is answered with a snapshot of the publisher's cache
+state, followed by an ordinary replay of the batches after it.
 
 How it works:
 
@@ -13,10 +14,8 @@ How it works:
 - The recorder thread folds queued batches into a `KVCacheSnapshot`: one
   record per block hash with its parent, tokens and hash inputs, and a live
   reference count per scope (medium, KV cache group, locality, ownership).
-- On a request, the recorder folds everything queued so far and replies with
-  the last folded sequence, the publisher identity, and event batches that
-  rebuild the live state. The router applies them like live events, then
-  follows the live stream from the next sequence.
+- On request, the recorder encodes one event batch that rebuilds the live
+  state and hands it to the publisher thread with the last folded sequence.
 
 A record stays while its block is resident in any scope, while a retained
 record names it as parent, and for `RING_BATCHES` event-carrying batches after
@@ -33,7 +32,7 @@ are stored again. Across cache specs the widest span stated for a hash sets its
 inputs, and a group stating a narrower one only adds residency.
 
 Any recorder error, including a full input queue or an exceeded limit, stops
-the recorder: it logs, frees its state, and answers every request as
+the recorder: it logs, frees its state, and reports every snapshot as
 unavailable until the engine restarts. Live publishing is unaffected.
 """
 
@@ -44,11 +43,9 @@ import uuid
 from array import array
 from collections import deque
 from collections.abc import Iterator
-from contextlib import suppress
 from typing import Any
 
 import msgspec
-import zmq
 
 from vllm.distributed.kv_events import (
     MEDIUM_GPU,
@@ -56,8 +53,8 @@ from vllm.distributed.kv_events import (
     BlockRemoved,
     BlockStored,
     EventBatch,
-    KVEventBatch,
-    ZmqEventPublisher,
+    IdentifiedKVEventBatch,
+    KVCacheEvent,
 )
 from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_utils import (
@@ -67,8 +64,6 @@ from vllm.v1.core.kv_cache_utils import (
 )
 
 logger = init_logger(__name__)
-SNAPSHOT_REQUEST = b"snapshot"
-SNAPSHOT_UNAVAILABLE_SEQ = -2
 # medium, group_idx, locality, ownership
 _Scope = tuple[str | None, int | None, str | None, str | None]
 _BlockKey = tuple[_Scope, ExternalBlockHash]
@@ -380,18 +375,20 @@ class KVCacheSnapshot:
     def export(
         self, max_blocks_per_event: int = 1024
     ) -> Iterator[BlockStored | BlockRemoved]:
-        """Teach every retained block, clear the dead, then set live residency.
+        """Events that rebuild the live state, as an eviction history would.
 
         Each rebuildable block is stored with its tokens, parents first, once
-        per cache spec that stated them, in a group of that spec: a live scope
-        of the group if there is one, else the group's GPU scope. Dead blocks
-        are removed again. Token-less stores then bring every live scope to its
-        exact count, and a last removal drops the teaching store of each live
-        block. The consumer counts references per scope and hash, so that
-        removal never evicts, a live block keeps its engine hash resolvable
-        throughout, and a dead block the consumer keys like a live one is
-        removed before the live residency is set. Blocks that cannot be
-        rebuilt, and their descendants, are left out.
+        per cache spec that stated them, in a group of that spec: in a live
+        scope of the group, where the store counts toward its residency, else
+        in the group's GPU scope as a transient copy. Once a chain's
+        descendants are stored, token-less stores bring its blocks' live scopes
+        to their counts, and its transient copies are removed. Siblings with
+        transient copies come first, so a removal never follows the store of a
+        live block a consumer keys like the removed one.
+
+        No event removes a live copy, so consumers that count references and
+        consumers that keep sets of blocks both end with the live state. Blocks
+        that cannot be rebuilt, and their descendants, are left out.
         """
         # Most blocks have one child, so only branch points allocate a list.
         first_child: dict[ExternalBlockHash, ExternalBlockHash] = {}
@@ -408,12 +405,12 @@ class KVCacheSnapshot:
         # a consumer can ignore the stores of a group's kind (sliding window,
         # Mamba).
         live_scope: dict[tuple[ExternalBlockHash, int | None], _Scope] = {}
-        for live_key in self._live:
-            h, group = live_key[1], live_key[0][1]
+        live_by_hash: dict[ExternalBlockHash, list[tuple[_Scope, int]]] = {}
+        for (scope, h), count in self._live.items():
+            live_by_hash.setdefault(h, []).append((scope, count))
             record = self._records[h]
-            if group == record.group or group in record.spec_groups:
-                live_scope.setdefault((h, group), live_key[0])
-        live = {h for _, h in self._live}
+            if scope[1] == record.group or scope[1] in record.spec_groups:
+                live_scope.setdefault((h, scope[1]), scope)
 
         def buildable(h: ExternalBlockHash) -> bool:
             record = self._records[h]
@@ -425,6 +422,9 @@ class KVCacheSnapshot:
                 live_scope.get((h, group)) or (MEDIUM_GPU, group, None, None)
                 for group in (record.group, *record.spec_groups)
             )
+
+        def transient(h: ExternalBlockHash) -> list[_Scope]:
+            return [scope for scope in scopes(h) if (scope, h) not in self._live]
 
         def attrs(h: ExternalBlockHash) -> tuple:
             record = self._records[h]
@@ -467,102 +467,115 @@ class KVCacheSnapshot:
                     lookahead_token_ids=lookahead,
                 )
 
-        def removals(hashes: Iterator[ExternalBlockHash]) -> Iterator[BlockRemoved]:
-            scoped: dict[_Scope, list[ExternalBlockHash]] = {}
-            for h in hashes:
-                for scope in scopes(h):
-                    scoped.setdefault(scope, []).append(h)
-            for (medium, group, locality, ownership), blocks in scoped.items():
-                for start in range(0, len(blocks), max_blocks_per_event):
+        def residency(
+            refs: dict[_Scope, list[tuple[ExternalBlockHash, int]]],
+        ) -> Iterator[BlockStored]:
+            """Token-less stores, one reference per round, as offloading
+            placeholder stores: the consumer resolves each hash. The group's
+            kind lets a consumer that has not seen the group classify it."""
+            for (medium, group, locality, ownership), pending in refs.items():
+                kind, window = self._groups.get(group, (None, None))
+                round_ = 0
+                while pending:
+                    hashes = [h for h, _ in pending]
+                    for start in range(0, len(hashes), max_blocks_per_event):
+                        yield BlockStored(
+                            block_hashes=hashes[start : start + max_blocks_per_event],
+                            parent_block_hash=None,
+                            token_ids=[],
+                            block_size=0,
+                            lora_id=None,
+                            medium=medium,
+                            lora_name=None,
+                            group_idx=group,
+                            kv_cache_spec_kind=kind,
+                            kv_cache_spec_sliding_window=window,
+                            locality=locality,
+                            ownership=ownership,
+                        )
+                    round_ += 1
+                    pending = [(h, count) for h, count in pending if count > round_]
+
+        def finish(blocks: list[ExternalBlockHash]) -> Iterator[KVCacheEvent]:
+            """The live references a chain's teaching stores do not hold, then
+            the removal of its transient copies."""
+            refs: dict[_Scope, list[tuple[ExternalBlockHash, int]]] = {}
+            removed: dict[_Scope, list[ExternalBlockHash]] = {}
+            for h in blocks:
+                taught = scopes(h)
+                for scope, count in live_by_hash.get(h, ()):
+                    if count > (scope in taught):
+                        refs.setdefault(scope, []).append(
+                            (h, count - (scope in taught))
+                        )
+                for scope in taught:
+                    if (scope, h) not in self._live:
+                        removed.setdefault(scope, []).append(h)
+            yield from residency(refs)
+            for (medium, group, locality, ownership), hashes in removed.items():
+                for start in range(0, len(hashes), max_blocks_per_event):
                     yield BlockRemoved(
-                        block_hashes=blocks[start : start + max_blocks_per_event],
+                        block_hashes=hashes[start : start + max_blocks_per_event],
                         medium=medium,
                         group_idx=group,
                         locality=locality,
                         ownership=ownership,
                     )
 
-        included: set[ExternalBlockHash] = set()
-        stack = [h for h in reversed(roots) if buildable(h)]
+        def ordered(hashes: list[ExternalBlockHash]) -> list[ExternalBlockHash]:
+            # Popped from a stack, so chains with transient copies go last.
+            return sorted(
+                (h for h in hashes if buildable(h)), key=lambda h: bool(transient(h))
+            )
+
+        stack: list[tuple[bool, list[ExternalBlockHash]]] = [
+            (False, [h]) for h in ordered(roots)
+        ]
         while stack:
-            h = stack.pop()
-            blocks = [h]
+            done, blocks = stack.pop()
+            if done:
+                yield from finish(blocks)
+                continue
+            h = blocks[0]
             key = attrs(h)
+            children: list[ExternalBlockHash] = []
             while True:
-                included.add(h)
                 child = first_child.get(h)
                 if child is None:
                     break
                 if h in more_children:
-                    stack.extend(
-                        c for c in reversed([child, *more_children[h]]) if buildable(c)
-                    )
+                    children = [child, *more_children[h]]
                     break
                 if not buildable(child):
                     break
                 if attrs(child) != key or len(blocks) == max_blocks_per_event:
-                    stack.append(child)
+                    children = [child]
                     break
                 blocks.append(child)
                 h = child
             yield from segments(blocks)
-
-        yield from removals(h for h in included if h not in live)
-
-        # Every live scope reaches its exact count, one reference per round.
-        refs: dict[_Scope, list[tuple[ExternalBlockHash, int]]] = {}
-        for (live_scope_key, h), count in self._live.items():
-            if h in included:
-                refs.setdefault(live_scope_key, []).append((h, count))
-        for (medium, group, locality, ownership), owed in refs.items():
-            kind, window = self._groups.get(group, (None, None))
-            round_ = 0
-            while owed:
-                hashes = [h for h, _ in owed]
-                for start in range(0, len(hashes), max_blocks_per_event):
-                    # The shape of an offloading placeholder store: the
-                    # consumer resolves each hash. The group's kind lets a
-                    # consumer that has not seen the group classify it.
-                    yield BlockStored(
-                        block_hashes=hashes[start : start + max_blocks_per_event],
-                        parent_block_hash=None,
-                        token_ids=[],
-                        block_size=0,
-                        lora_id=None,
-                        medium=medium,
-                        lora_name=None,
-                        group_idx=group,
-                        kv_cache_spec_kind=kind,
-                        kv_cache_spec_sliding_window=window,
-                        locality=locality,
-                        ownership=ownership,
-                    )
-                round_ += 1
-                owed = [(h, count) for h, count in owed if count > round_]
-
-        yield from removals(h for h in live if h in included)
+            stack.append((True, blocks))
+            stack.extend((False, [c]) for c in ordered(children))
 
 
 class KVEventSnapshotRecorder:
-    """Folds published batches on its own thread and serves snapshots.
+    """Folds published batches on its own thread and builds snapshots.
 
-    `publisher_id` identifies the publisher until it restarts. Any recorder
-    error stops the recorder for the rest of the publisher's life, and live
-    publishing continues.
+    `request()` asks for a snapshot of everything recorded so far; it is
+    delivered on `built` as `(last folded sequence, encoded batch)`, or as
+    None once the recorder has stopped. Any recorder error stops it for the
+    rest of the publisher's life, and live publishing continues.
     """
 
     # The publisher waits this long for queue room before the recorder stops.
     MAX_RECORD_WAIT_S = 1.0
     MAX_PENDING_BATCHES = 4096
-    POLL_INTERVAL_MS = 20
-    # Bounds replies queued for one requester that stopped reading.
-    MAX_QUEUED_REPLIES = 4
-    EVENTS_PER_CHUNK = 256
+    POLL_INTERVAL_S = 0.02
+    EVENTS_PER_YIELD = 256
     BLOCKS_PER_EVENT = 1024
 
     def __init__(
         self,
-        endpoint: str,
         data_parallel_rank: int,
         max_blocks: int = 1_000_000,
         max_response_bytes: int = 256 * 1024 * 1024,
@@ -573,21 +586,13 @@ class KVEventSnapshotRecorder:
         self._inbox: queue.Queue[tuple[int, EventBatch]] = queue.Queue(
             self.MAX_PENDING_BATCHES
         )
+        self.built: queue.Queue[tuple[int, bytes] | None] = queue.Queue()
         # None once the recorder has stopped.
         self._snapshot: KVCacheSnapshot | None = KVCacheSnapshot(max_blocks)
-        self._seq = -1
+        self._seq = 0
         self._failed = threading.Event()
+        self._requested = threading.Event()
         self._stop = threading.Event()
-        # Bound on the caller's thread so a bind error raises to the caller,
-        # as ZmqEventPublisher does; the recorder thread owns it afterwards.
-        self._router = zmq.Context.instance().socket(zmq.ROUTER)
-        self._router.setsockopt(zmq.LINGER, 0)
-        self._router.setsockopt(zmq.SNDHWM, self.MAX_QUEUED_REPLIES)
-        try:
-            self.endpoint = ZmqEventPublisher._bind(self._router, endpoint)
-        except Exception:
-            self._router.close()
-            raise
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="kv-snapshot-recorder"
         )
@@ -608,20 +613,20 @@ class KVEventSnapshotRecorder:
             )
             self._failed.set()
 
+    def request(self) -> None:
+        self._requested.set()
+
     def shutdown(self, timeout: float) -> None:
         self._stop.set()
         self._thread.join(timeout=timeout)
 
     def _run(self) -> None:
-        with self._router as router:
-            while not self._stop.is_set():
-                requested = router.poll(self.POLL_INTERVAL_MS)
-                # Fold before replying, so a snapshot covers every batch
-                # published before the request, which the requester may
-                # already hold from the live stream.
-                self._drain()
-                if requested:
-                    self._serve(router)
+        while not self._stop.is_set():
+            requested = self._requested.wait(self.POLL_INTERVAL_S)
+            self._drain()
+            if requested:
+                self._requested.clear()
+                self.built.put(self._build())
 
     def _drain(self) -> None:
         # A finite cut: batches published while folding wait for the next call.
@@ -643,59 +648,33 @@ class KVEventSnapshotRecorder:
         if self._failed.is_set():
             self._snapshot = None
 
-    def _serve(self, router: zmq.Socket) -> None:
-        # A REQ request arrives on the ROUTER as [peer identity, empty
-        # delimiter, request]; the reply goes back under the same two frames.
-        frames = router.recv_multipart()
-        if len(frames) != 3 or frames[1] or frames[2] != SNAPSHOT_REQUEST:
-            logger.warning(
-                "Ignoring a malformed KV snapshot request of %d frames", len(frames)
+    def _build(self) -> tuple[int, bytes] | None:
+        if self._snapshot is None:
+            return None
+        try:
+            # Events are encoded one by one, so the engine threads can take the
+            # GIL between them, and then joined into one replayable batch.
+            encoder = msgspec.msgpack.Encoder()
+            events, size = [], 0
+            for event in self._snapshot.export(self.BLOCKS_PER_EVENT):
+                events.append(msgspec.Raw(encoder.encode(event)))
+                size += len(events[-1])
+                if size > self._max_response_bytes:
+                    raise ValueError("Snapshot response budget exceeded")
+                if len(events) % self.EVENTS_PER_YIELD == 0:
+                    time.sleep(0)
+            batch = IdentifiedKVEventBatch(
+                ts=time.time(),
+                events=events,  # type: ignore[arg-type]
+                data_parallel_rank=self._dp_rank,
+                publisher_id=self.publisher_id,
             )
-            return
-        reply = [
-            SNAPSHOT_UNAVAILABLE_SEQ.to_bytes(8, "big", signed=True),
-            self.publisher_id,
-        ]
-        if self._snapshot is not None:
-            try:
-                chunks, size = [], 0
-                for chunk in self._encode_chunks(self._snapshot):
-                    size += len(chunk)
-                    if size > self._max_response_bytes:
-                        raise ValueError("Snapshot response budget exceeded")
-                    chunks.append(chunk)
-                reply[0] = self._seq.to_bytes(8, "big", signed=True)
-                reply.extend(chunks)
-            except Exception:
-                logger.exception(
-                    "KV snapshot export failed; snapshots are unavailable "
-                    "until the engine restarts"
-                )
-                self._failed.set()
-                self._snapshot = None
-        # A requester that stopped reading retries; it cannot hold this thread.
-        with suppress(zmq.Again):
-            router.send_multipart(frames[:2] + reply, flags=zmq.DONTWAIT, copy=False)
-
-    def _encode_chunks(self, snapshot: KVCacheSnapshot) -> Iterator[bytes]:
-        encoder = msgspec.msgpack.Encoder()
-        ts = time.time()
-        events: list[BlockStored | BlockRemoved] = []
-        for event in snapshot.export(self.BLOCKS_PER_EVENT):
-            events.append(event)
-            if len(events) == self.EVENTS_PER_CHUNK:
-                yield encoder.encode(self._chunk(ts, events))
-                events = []
-                # Let the engine threads take the GIL between chunks.
-                time.sleep(0)
-        if events:
-            yield encoder.encode(self._chunk(ts, events))
-
-    def _chunk(
-        self, ts: float, events: list[BlockStored | BlockRemoved]
-    ) -> KVEventBatch:
-        return KVEventBatch(
-            ts=ts,
-            events=events,  # type: ignore[arg-type]
-            data_parallel_rank=self._dp_rank,
-        )
+            return self._seq, encoder.encode(batch)
+        except Exception:
+            logger.exception(
+                "KV snapshot export failed; snapshots are unavailable "
+                "until the engine restarts"
+            )
+            self._failed.set()
+            self._snapshot = None
+            return None

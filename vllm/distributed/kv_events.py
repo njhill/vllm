@@ -343,9 +343,10 @@ class ZmqEventPublisher(EventPublisher):
         replay_endpoint: Optional ROUTER address for replay requests. When given,
             subscribers can request missed batches by sending the starting sequence
             number as an 8-byte big-endian integer.
-        snapshot_endpoint: Optional ROUTER address serving snapshots of the live
-            KV cache state. When enabled, live and replay batches are
-            `IdentifiedKVEventBatch`, and idle publishers emit empty batches. See
+        enable_snapshots: Answer replay requests from sequence 0 whose history
+            has left the buffer with a snapshot of the KV cache state, then the
+            batches after it. Live sequences then start at 1, batches are
+            `IdentifiedKVEventBatch`, and idle publishers send heartbeats. See
             `vllm.distributed.kv_events_snapshot`.
         snapshot_max_blocks: Most block records the snapshot recorder retains, and
             separately most live block references across all tiers.
@@ -361,10 +362,14 @@ class ZmqEventPublisher(EventPublisher):
 
     SHUTDOWN_TIMEOUT: float = 1.0
     END_SEQ = (-1).to_bytes(8, "big", signed=True)
-    # With snapshots on, an idle publisher sends an empty batch this often. A
-    # subscriber waits for a live message before it requests a snapshot, since
-    # a SUB socket drops messages until its subscription reaches the publisher,
-    # and the next sequence number exposes a lost final batch.
+    # With snapshots on, ends a replay whose requested history is gone: a
+    # replay from 0 without a snapshot, or from a sequence the buffer dropped.
+    UNAVAILABLE_SEQ = (-2).to_bytes(8, "big", signed=True)
+    # With snapshots on, an idle publisher sends an empty batch this often,
+    # under the last sequence it published. A subscriber waits for a live
+    # message before it requests a snapshot, since a SUB socket drops messages
+    # until its subscription reaches the publisher, and the repeated sequence
+    # exposes a lost final batch.
     HEARTBEAT_INTERVAL_S: float = 1.0
 
     def __init__(
@@ -376,7 +381,7 @@ class ZmqEventPublisher(EventPublisher):
         hwm: int = 100_000,
         max_queue_size: int = 100_000,
         topic: str = "",
-        snapshot_endpoint: str | None = None,
+        enable_snapshots: bool = False,
         snapshot_max_blocks: int = 1_000_000,
         snapshot_max_response_bytes: int = 256 * 1024 * 1024,
         config: PublisherConfig | None = None,
@@ -401,10 +406,12 @@ class ZmqEventPublisher(EventPublisher):
         self._frontend_endpoint = frontend_endpoint
         self._hwm = hwm
         # ZMQ acks reads only every HWM/2 messages, so the sender can see up to
-        # HWM/2 stale messages; 2x lets a full replay plus marker always fit.
-        self._replay_hwm = 2 * (buffer_steps + 1)
+        # HWM/2 stale messages; 2x lets a full replay plus a snapshot and the
+        # marker always fit.
+        self._replay_hwm = 2 * (buffer_steps + 2)
+        if enable_snapshots and (replay_endpoint is None or buffer_steps < 1):
+            raise ValueError("KV event snapshots need a replay endpoint and buffer")
         self._socket_setup()
-        snapshot_endpoint = self.offset_endpoint_port(snapshot_endpoint, self._dp_rank)
         # Keep the caller's config type (KVEventsConfig / ECEventsConfig) but
         # report the DP-offset endpoints consumers actually need to connect to.
         if config is None:
@@ -413,6 +420,7 @@ class ZmqEventPublisher(EventPublisher):
                 publisher="zmq",
                 endpoint=self._endpoint,
                 replay_endpoint=self._replay_endpoint,
+                enable_snapshots=enable_snapshots,
                 snapshot_max_blocks=snapshot_max_blocks,
                 snapshot_max_response_bytes=snapshot_max_response_bytes,
                 buffer_steps=buffer_steps,
@@ -436,31 +444,24 @@ class ZmqEventPublisher(EventPublisher):
             )
 
         self._snapshot_recorder: KVEventSnapshotRecorder | None = None
-        if snapshot_endpoint is not None:
+        # The latest built snapshot, as (sequence, payload), and the replay
+        # clients waiting for one.
+        self._snapshot: tuple[int, bytes] | None = None
+        self._snapshot_waiters: list[bytes] = []
+        if enable_snapshots:
             # Imported here because kv_events_snapshot imports this module.
             from vllm.distributed import kv_events_snapshot
 
-            try:
-                self._snapshot_recorder = kv_events_snapshot.KVEventSnapshotRecorder(
-                    snapshot_endpoint,
-                    self._dp_rank,
-                    max_blocks=snapshot_max_blocks,
-                    max_response_bytes=snapshot_max_response_bytes,
-                )
-            except Exception:
-                logger.error("Failed to start KV snapshots on %s", snapshot_endpoint)
-                if self._pub is not None:
-                    self._pub.close(linger=0)
-                if self._replay is not None:
-                    self._replay.close(linger=0)
-                raise
-            if isinstance(self._publisher_config, KVEventsConfig):
-                self._publisher_config.snapshot_endpoint = (
-                    self._snapshot_recorder.endpoint
-                )
+            self._snapshot_recorder = kv_events_snapshot.KVEventSnapshotRecorder(
+                self._dp_rank,
+                max_blocks=snapshot_max_blocks,
+                max_response_bytes=snapshot_max_response_bytes,
+            )
 
         # Payload
-        self._seq_gen = count()
+        # With snapshots, sequence 0 means nothing was published yet.
+        self._last_seq = 0
+        self._seq_gen = count(1 if enable_snapshots else 0)
         self._topic_bytes = topic.encode("utf-8")
 
         # Thread
@@ -587,47 +588,50 @@ class ZmqEventPublisher(EventPublisher):
                 except Exception as e:
                     logger.exception("Error in replay: %s", e)
 
+            if self._snapshot_recorder is not None:
+                self._serve_built_snapshot()
+
             # --- main queue (critical) ---------------------------------
-            is_heartbeat = False
             try:
                 event = self._event_queue.get(timeout=0.1)
                 if event is None:
                     break  # Sentinel received, exit thread
             except queue.Empty:
                 if (
-                    self._snapshot_recorder is None
-                    or time.monotonic() - last_send < self.HEARTBEAT_INTERVAL_S
+                    self._snapshot_recorder is not None
+                    and time.monotonic() - last_send >= self.HEARTBEAT_INTERVAL_S
                 ):
-                    continue
-                is_heartbeat = True
-                event = KVEventBatch(
-                    ts=time.time(), events=[], data_parallel_rank=self._dp_rank
-                )
+                    # An empty batch under the last published sequence. Real
+                    # batches are never empty, so subscribers tell them apart.
+                    heartbeat = KVEventBatch(
+                        ts=time.time(), events=[], data_parallel_rank=self._dp_rank
+                    )
+                    self._pub.send_multipart(
+                        (
+                            self._topic_bytes,
+                            self._last_seq.to_bytes(8, "big"),
+                            self._encode(heartbeat),
+                        )
+                    )
+                    last_send = time.monotonic()
+                continue
 
             try:
                 seq = next(self._seq_gen)
-                if self._snapshot_recorder is None:
-                    payload = self._pack.encode(event)
-                else:
-                    # Record before sending so that any batch a subscriber has
-                    # received is covered by the next snapshot it requests.
+                if self._snapshot_recorder is not None:
                     self._snapshot_recorder.record(seq, event)
-                    payload = self._pack.encode(
-                        IdentifiedKVEventBatch(
-                            ts=event.ts,
-                            events=event.events,
-                            data_parallel_rank=event.data_parallel_rank,
-                            publisher_id=self._snapshot_recorder.publisher_id,
-                        )
-                    )
-
+                payload = self._encode(event)
                 seq_bytes = seq.to_bytes(8, "big")
                 self._pub.send_multipart((self._topic_bytes, seq_bytes, payload))
 
                 self._buffer.append((seq, payload))
+                self._last_seq = seq
+                if self._snapshot is not None and not self._replayable(
+                    self._snapshot[0]
+                ):
+                    self._snapshot = None
                 last_send = time.monotonic()
-                if not is_heartbeat:
-                    self._event_queue.task_done()
+                self._event_queue.task_done()
 
             except Exception as e:
                 # Publishing failed;  back-off a bit to avoid a tight error loop
@@ -644,7 +648,30 @@ class ZmqEventPublisher(EventPublisher):
             return
         client_id, _, start_seq_bytes = frame
         start_seq = int.from_bytes(start_seq_bytes, "big")
+        if (
+            self._snapshot_recorder is not None
+            and self._buffer
+            and self._buffer[0][0] > max(start_seq, 1)
+        ):
+            if start_seq > 0:
+                # A consumer that holds state up to there must resync from 0.
+                self._replay.send_multipart(
+                    (client_id, b"", b"", self.UNAVAILABLE_SEQ, b"")
+                )
+                return
+            # The history has left the buffer: replay a snapshot instead.
+            if self._snapshot is not None and self._replayable(self._snapshot[0]):
+                self._replay_snapshot(client_id, self._snapshot)
+            else:
+                # Waiters share the build in progress, if there is one.
+                if not self._snapshot_waiters:
+                    self._snapshot_recorder.request()
+                self._snapshot_waiters.append(client_id)
+            return
+        self._send_replay(client_id, start_seq)
 
+    def _send_replay(self, client_id: bytes, start_seq: int) -> None:
+        assert self._replay is not None  # narrows type for mypy
         for seq, buf in self._buffer:
             if seq >= start_seq:
                 # Subscriber receives (topic, seq_bytes, payload)
@@ -653,6 +680,55 @@ class ZmqEventPublisher(EventPublisher):
                 )
         # Send end of sequence marker
         self._replay.send_multipart((client_id, b"", b"", self.END_SEQ, b""))
+
+    def _replayable(self, snapshot_seq: int) -> bool:
+        """Whether the buffer holds every batch after a snapshot's sequence."""
+        return snapshot_seq + 1 >= self._buffer[0][0]
+
+    def _replay_snapshot(self, client_id: bytes, snapshot: tuple[int, bytes]) -> None:
+        """Send the snapshot as a replayed batch under the last sequence it
+        covers, then replay the batches after it."""
+        assert self._replay is not None  # narrows type for mypy
+        seq, payload = snapshot
+        self._replay.send_multipart(
+            (client_id, b"", self._topic_bytes, seq.to_bytes(8, "big"), payload),
+            copy=False,
+        )
+        self._send_replay(client_id, seq + 1)
+
+    def _serve_built_snapshot(self) -> None:
+        assert self._snapshot_recorder is not None and self._replay is not None
+        try:
+            built = self._snapshot_recorder.built.get_nowait()
+        except queue.Empty:
+            return
+        # Kept for later requests while the buffer still continues it.
+        self._snapshot = built
+        waiters, self._snapshot_waiters = self._snapshot_waiters, []
+        for client_id in waiters:
+            if built is None:
+                self._replay.send_multipart(
+                    (client_id, b"", b"", self.UNAVAILABLE_SEQ, b"")
+                )
+            elif self._replayable(built[0]):
+                self._replay_snapshot(client_id, built)
+            else:
+                # The buffer moved past the snapshot while it was built.
+                self._snapshot_waiters.append(client_id)
+        if self._snapshot_waiters:
+            self._snapshot_recorder.request()
+
+    def _encode(self, batch: EventBatch) -> bytes:
+        if self._snapshot_recorder is None:
+            return self._pack.encode(batch)
+        return self._pack.encode(
+            IdentifiedKVEventBatch(
+                ts=batch.ts,
+                events=batch.events,
+                data_parallel_rank=batch.data_parallel_rank,
+                publisher_id=self._snapshot_recorder.publisher_id,
+            )
+        )
 
     @staticmethod
     def offset_endpoint_port(
@@ -732,7 +808,7 @@ class EventPublisherFactory:
             if isinstance(config, KVEventsConfig):
                 kwargs.update(
                     frontend_endpoint=config._frontend_endpoint,
-                    snapshot_endpoint=config.snapshot_endpoint,
+                    enable_snapshots=config.enable_snapshots,
                     snapshot_max_blocks=config.snapshot_max_blocks,
                     snapshot_max_response_bytes=config.snapshot_max_response_bytes,
                 )
@@ -745,8 +821,15 @@ class EventPublisherFactory:
         kwargs = asdict(config)
         kwargs.pop("publisher")
         if isinstance(config, KVEventsConfig):
-            kwargs.pop("enable_kv_cache_events")
-            kwargs.pop("_frontend_endpoint", None)
+            # Settings of the built-in publisher only.
+            for name in (
+                "enable_kv_cache_events",
+                "_frontend_endpoint",
+                "enable_snapshots",
+                "snapshot_max_blocks",
+                "snapshot_max_response_bytes",
+            ):
+                kwargs.pop(name)
         elif isinstance(config, ECEventsConfig):
             kwargs.pop("enable_ec_cache_events")
         return constructor(data_parallel_rank=data_parallel_rank, **kwargs)

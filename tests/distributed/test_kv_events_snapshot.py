@@ -5,7 +5,6 @@ import queue
 import random
 import threading
 import time
-import uuid
 from collections import Counter
 
 import msgspec
@@ -78,6 +77,20 @@ def counts(events, live: Counter | None = None):
             for key in list(live):
                 if key[0] in ("GPU", None):
                     del live[key]
+    return live
+
+
+def present(events, live: set | None = None):
+    """Residency as a consumer that keeps a set of blocks reads it."""
+    if live is None:
+        live = set()
+    for e in events:
+        if isinstance(e, BlockStored):
+            live.update((e.medium, e.group_idx, h) for h in e.block_hashes)
+        elif isinstance(e, BlockRemoved):
+            live.difference_update((e.medium, e.group_idx, h) for h in e.block_hashes)
+        else:
+            live -= {key for key in live if key[0] in ("GPU", None)}
     return live
 
 
@@ -577,9 +590,10 @@ def test_window_group_naming_a_block_does_not_conflict(window_first):
 
 
 def test_residency_stores_name_their_group_kind():
-    """Groups of one cache spec teach a block once. The other groups only get
-    token-less residency stores, which carry the group's kind so a joining
-    consumer that learns kinds from stores can classify them."""
+    """Groups of one cache spec teach a block once, and that store counts as
+    its residency there. The other groups only get token-less residency
+    stores, which carry the group's kind so a joining consumer that learns
+    kinds from stores can classify them."""
     history = []
     for group in (0, 1):
         event = stored([1, 2], group=group)
@@ -594,11 +608,8 @@ def test_residency_stores_name_their_group_kind():
         for e in exported
         if isinstance(e, BlockStored)
     }
-    assert kinds == {
-        (0, True, "full_attention"),
-        (0, False, "full_attention"),
-        (1, False, "full_attention"),
-    }
+    assert kinds == {(0, True, "full_attention"), (1, False, "full_attention")}
+    assert not any(isinstance(e, BlockRemoved) for e in exported)
 
 
 def cache_history(
@@ -765,12 +776,13 @@ def test_snapshot_then_live_follows_the_full_stream(variant, seed):
     lag = 3
     history = list(cache_history(seed, steps=150, lag=lag, **HISTORIES[variant]))
     full_stream = RouterModel(forget=False)
-    states = []
+    states, resident, live = [], [], Counter()
     for events in history:
         full_stream.apply(events)
         states.append(
             (full_stream.state(), full_stream.resolved(), Counter(full_stream.refs))
         )
+        resident.append(set(counts(events, live)))
     carrying = [i for i, events in enumerate(history) if events]
     follow = KVCacheSnapshot.RING_BATCHES + lag + 1
     snap = KVCacheSnapshot()
@@ -781,16 +793,20 @@ def test_snapshot_then_live_follows_the_full_stream(variant, seed):
         exact, router = RouterModel(forget=False), RouterModel(strict=False)
         exact.apply(exported)
         router.apply(exported)
+        blocks = present(exported)
         state, resolved, _ = states[cut]
         assert (exact.state(), exact.resolved()) == (state, resolved)
         assert router.state() == state
+        assert blocks == resident[cut]
         end = carrying[min(n + follow, len(carrying) - 1)]
         for events in history[cut + 1 : end + 1]:
             exact.apply(events)
             router.apply(events)
+            present(events, blocks)
         state, resolved, refs = states[end]
         assert (exact.state(), exact.resolved()) == (state, resolved)
         assert router.entries <= state[0] and router.refs <= refs
+        assert blocks == resident[end]
 
 
 @pytest.mark.parametrize("seed", range(3))
@@ -815,23 +831,28 @@ def test_short_ring_leaves_out_what_it_cannot_rebuild(monkeypatch, seed):
     assert any(complete[first_partial:])
 
 
+BUFFER_STEPS = 4
+
+
 @pytest.fixture
 def publisher(monkeypatch):
+    """A snapshot publisher whose replay buffer loses history quickly."""
     monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
     endpoints = None
 
     def create():
+        live, replay = endpoints or ("tcp://*:0", "tcp://*:0")
         return ZmqEventPublisher(
             0,
-            endpoint=endpoints[0].replace("127.0.0.1", "*")
-            if endpoints
-            else "tcp://*:0",
-            snapshot_endpoint=endpoints[1] if endpoints else "tcp://*:0",
+            endpoint=live.replace("127.0.0.1", "*"),
+            replay_endpoint=replay.replace("127.0.0.1", "*"),
+            buffer_steps=BUFFER_STEPS,
+            enable_snapshots=True,
         )
 
     pub = create()
     config = pub.get_publisher_config()
-    endpoints = (config.endpoint, config.snapshot_endpoint)
+    endpoints = (config.endpoint, config.replay_endpoint)
     yield pub, endpoints, create
     pub.shutdown()
 
@@ -840,13 +861,30 @@ def client(endpoints):
     return SnapshotClient(*endpoints)
 
 
-def request(endpoints):
-    with zmq.Context.instance().socket(zmq.REQ) as sock:
+def replay(endpoints, start=0):
+    """Return the (sequence, payloads) messages of a replay and its end."""
+    messages = []
+    with zmq.Context.instance().socket(zmq.DEALER) as sock:
         sock.setsockopt(zmq.LINGER, 0)
         sock.connect(endpoints[1])
-        sock.send(b"snapshot")
-        assert sock.poll(5000)
-        return sock.recv_multipart()
+        sock.send_multipart([b"", start.to_bytes(8, "big")])
+        while True:
+            assert sock.poll(5000)
+            frames = sock.recv_multipart()
+            seq = int.from_bytes(frames[2], "big", signed=True)
+            if seq < 0:
+                return messages, seq
+            messages.append((seq, frames[3:]))
+
+
+def replayed_events(messages):
+    decoder = msgspec.msgpack.Decoder(type=KVEventBatch)
+    return [
+        e
+        for _, payloads in messages
+        for p in payloads
+        for e in decoder.decode(p).events
+    ]
 
 
 def publish(pub, events):
@@ -854,60 +892,208 @@ def publish(pub, events):
     pub._event_queue.join()
 
 
-def test_empty_snapshot_and_idle_subscription(publisher):
-    pub, port, _ = publisher
-    reply = request(port)
-    assert int.from_bytes(reply[0], "big", signed=True) == -1
-    assert reply[1] == pub._snapshot_recorder.publisher_id
-    with_client = client(port)
-    try:
-        seq, payloads = with_client.bootstrap()
-        assert seq >= 0  # heartbeat establishes SUB delivery
-        assert payloads == []
-    finally:
-        with_client.close()
+def lose_history(pub):
+    """Publish more batches than the replay buffer keeps."""
+    for h in range(100, 100 + BUFFER_STEPS + 1):
+        publish(pub, [stored([h]), BlockRemoved(block_hashes=[h], medium="GPU")])
 
 
-def test_initial_live_message_obeys_bootstrap_buffer_limit(publisher, monkeypatch):
+def test_idle_publisher_bootstraps_on_heartbeats(publisher):
     _, endpoints, _ = publisher
+    assert replay(endpoints) == ([], -1)
     c = client(endpoints)
-    monkeypatch.setattr(c, "MAX_BUFFER_BYTES", 1)
     try:
-        with pytest.raises(ResyncRequired, match="buffer exhausted"):
-            c.bootstrap()
-        assert not c.ready
+        assert c.bootstrap() == (0, [])
+        assert c.poll(2000) is None  # a heartbeat repeats sequence 0
+        assert c.ready and c.next_seq == 1
     finally:
         c.close()
 
 
-def test_record_happens_before_send(publisher, monkeypatch):
-    pub, port, _ = publisher
-    entered, release = threading.Event(), threading.Event()
-    record = pub._snapshot_recorder.record
+def test_replay_from_zero_is_plain_while_history_is_buffered(publisher):
+    pub, endpoints, _ = publisher
+    publish(pub, [stored([1])])
+    publish(pub, [stored([2])])
+    messages, end = replay(endpoints)
+    assert end == -1 and [seq for seq, _ in messages] == [1, 2]
+    assert pub._snapshot is None
 
-    def blocked(seq, payload):
-        record(seq, payload)
-        entered.set()
-        assert release.wait(5)
 
-    c = client(port)
-    c.bootstrap()
-    monkeypatch.setattr(pub._snapshot_recorder, "record", blocked)
+def test_snapshot_replaces_lost_history(publisher):
+    pub, endpoints, _ = publisher
+    expected: Counter = Counter()
+    for events in random_batches(0, 60):
+        publish(pub, events)
+        counts(events, expected)
+    messages, end = replay(endpoints)
+    assert end == -1
+    seqs = [seq for seq, _ in messages]
+    assert seqs == list(range(seqs[0], seqs[0] + len(seqs))) and seqs[-1] == 60
+    # Every message, the snapshot included, is shaped like a replayed batch.
+    assert all(len(payloads) == 1 for _, payloads in messages)
+    events = replayed_events(messages)
+    assert counts(events) == expected
+    assert present(events) == set(expected)
+    first = msgspec.msgpack.decode(messages[0][1][0], type=IdentifiedKVEventBatch)
+    assert first.publisher_id == pub._snapshot_recorder.publisher_id
+
+
+def test_replay_from_a_lost_sequence_is_unavailable(publisher):
+    pub, endpoints, _ = publisher
+    lose_history(pub)
+    assert replay(endpoints, start=1) == ([], -2)
+    oldest = pub._buffer[0][0]
+    messages, end = replay(endpoints, start=oldest)
+    assert end == -1 and messages[0][0] == oldest
+
+
+def test_concurrent_and_later_requests_share_a_build(publisher, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    pub, endpoints, _ = publisher
+    recorder = pub._snapshot_recorder
+    builds = []
+    build = recorder._build
+
+    def counted():
+        builds.append(1)
+        return build()
+
+    monkeypatch.setattr(recorder, "_build", counted)
+    publish(pub, [stored([1, 2, 3])])
+    lose_history(pub)
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        replies = list(executor.map(lambda _: replay(endpoints), range(8)))
+    # A later request continues the same snapshot from the buffer.
+    publish(pub, [stored([4])])
+    replies.append(replay(endpoints))
+    assert len(builds) == 1
+    for messages, end in replies[:-1]:
+        assert end == -1
+        assert counts(replayed_events(messages)) == Counter(
+            {("GPU", None, h): 1 for h in (1, 2, 3)}
+        )
+    assert counts(replayed_events(replies[-1][0]))[("GPU", None, 4)] == 1
+
+
+def test_stopped_recorder_reports_unavailable(publisher, monkeypatch):
+    pub, endpoints, _ = publisher
+    c = client(endpoints)
     try:
-        pub.publish(KVEventBatch(ts=0, events=[stored([1])]))
-        assert entered.wait(5)
-        assert not c.sub.poll(100)
-        reply = request(port)
-        assert any(msgspec.msgpack.decode(chunk)[1] for chunk in reply[2:])
+        c.bootstrap()
+
+        def full(item, timeout):
+            raise queue.Full
+
+        monkeypatch.setattr(pub._snapshot_recorder._inbox, "put", full)
+        lose_history(pub)
+        while c.next_seq <= BUFFER_STEPS + 1:
+            c.poll()  # the live stream continues
+        assert replay(endpoints) == ([], -2)
     finally:
-        release.set()
         c.close()
+
+
+@pytest.mark.parametrize(
+    "limit", ["snapshot_max_blocks", "snapshot_max_response_bytes"]
+)
+def test_configured_budget_fails_closed(random_port, limit):
+    config = KVEventsConfig(
+        enable_kv_cache_events=True,
+        endpoint=f"inproc://snapshot-live-{random_port}",
+        replay_endpoint=f"inproc://snapshot-replay-{random_port}",
+        buffer_steps=BUFFER_STEPS,
+        enable_snapshots=True,
+        **{limit: 1},
+    )
+    pub = EventPublisherFactory.create(config)
+    try:
+        resolved = pub.get_publisher_config()
+        assert isinstance(resolved, KVEventsConfig)
+        assert getattr(resolved, limit) == 1 and resolved.enable_snapshots
+        publish(pub, [stored([1, 2])])
+        lose_history(pub)
+        assert replay((resolved.endpoint, resolved.replay_endpoint)) == ([], -2)
+    finally:
+        pub.shutdown()
+
+
+def test_snapshots_need_a_replay_endpoint():
+    with pytest.raises(ValueError, match="replay endpoint"):
+        ZmqEventPublisher(0, endpoint="inproc://no-replay", enable_snapshots=True)
+
+
+def test_served_snapshot_leaves_out_unbuildable_block(publisher):
+    """A block the recorder cannot rebuild is left out of the snapshot, and a
+    consumer following the live stream keeps going."""
+    pub, endpoints, _ = publisher
+    c = client(endpoints)
+    try:
+        c.bootstrap()
+        identity = c.publisher_id
+        publish(pub, [stored([1], medium="CPU"), stored([2])])
+        lose_history(pub)
+        messages, end = replay(endpoints)
+        assert end == -1
+        assert counts(replayed_events(messages)) == Counter({("GPU", None, 2): 1})
+        while c.next_seq <= pub._last_seq:
+            c.poll()
+        assert c.ready and c.publisher_id == identity
+    finally:
+        c.close()
+
+
+def test_data_parallel_rank_offsets_and_tags(random_port):
+    pub = ZmqEventPublisher(
+        2,
+        endpoint=f"inproc://snapshot-live-{random_port}",
+        replay_endpoint=f"inproc://snapshot-replay-{random_port}",
+        buffer_steps=BUFFER_STEPS,
+        enable_snapshots=True,
+    )
+    try:
+        config = pub.get_publisher_config()
+        assert config.replay_endpoint.endswith("_dp2")
+        publish(pub, [stored([1])])
+        lose_history(pub)
+        messages, _ = replay((config.endpoint, config.replay_endpoint))
+        snapshot = msgspec.msgpack.decode(messages[0][1][0], type=KVEventBatch)
+        assert snapshot.data_parallel_rank == 2
+    finally:
+        pub.shutdown()
+
+
+@pytest.mark.parametrize("snapshots", [False, True])
+def test_live_frames_keep_the_existing_format(random_port, snapshots):
+    """Sequence frames stay 8 bytes and a `KVEventBatch` decoder reads every
+    payload. Snapshots add an identity element and start sequences at 1."""
+    live = f"inproc://snapshot-live-{random_port}"
+    pub = ZmqEventPublisher(
+        0,
+        endpoint=live,
+        replay_endpoint=f"inproc://snapshot-replay-{random_port}",
+        enable_snapshots=snapshots,
+    )
+    try:
+        with zmq.Context.instance().socket(zmq.SUB) as sub:
+            sub.setsockopt(zmq.SUBSCRIBE, b"")
+            sub.connect(live)
+            time.sleep(0.1)
+            publish(pub, [stored([1])])
+            assert sub.poll(2000)
+            _, seq, payload = sub.recv_multipart()
+        assert int.from_bytes(seq, "big") == (1 if snapshots else 0)
+        decoded = msgspec.msgpack.decode(payload, type=KVEventBatch)
+        assert counts(decoded.events) == Counter({("GPU", None, 1): 1})
+        assert len(msgspec.msgpack.decode(payload)) == (4 if snapshots else 3)
+    finally:
+        pub.shutdown()
 
 
 @pytest.fixture
 def idle_recorder():
     """A recorder whose thread is stopped, so the test drives it."""
-    recorder = KVEventSnapshotRecorder(f"inproc://snapshot-{uuid.uuid4().hex}", 0)
+    recorder = KVEventSnapshotRecorder(0)
     recorder._stop.set()
     recorder._thread.join(5)
     recorder._stop.clear()
@@ -921,202 +1107,35 @@ def batch(events):
 
 def test_record_waits_for_room(idle_recorder, monkeypatch):
     monkeypatch.setattr(idle_recorder._inbox, "maxsize", 1)
-    idle_recorder.record(0, batch([stored([1])]))
-    waiting = threading.Thread(target=idle_recorder.record, args=(1, batch([])))
+    idle_recorder.record(1, batch([stored([1])]))
+    waiting = threading.Thread(target=idle_recorder.record, args=(2, batch([])))
     waiting.start()
     waiting.join(0.2)
     assert waiting.is_alive()
     idle_recorder._drain()
     waiting.join(5)
     assert not waiting.is_alive() and not idle_recorder._failed.is_set()
-    assert [seq for seq, _ in idle_recorder._inbox.queue] == [1]
-
-
-def test_recorder_that_stays_behind_fails_without_losing_live_batch(
-    publisher, monkeypatch
-):
-    pub, port, _ = publisher
-    c = client(port)
-    try:
-        c.bootstrap()
-        recorder = pub._snapshot_recorder
-
-        def full(item, timeout):
-            raise queue.Full
-
-        monkeypatch.setattr(recorder._inbox, "put", full)
-        publish(pub, [stored([1])])
-        assert c.poll() is not None
-        assert int.from_bytes(request(port)[0], "big", signed=True) == -2
-    finally:
-        c.close()
-
-
-def test_served_snapshot_leaves_out_unbuildable_block(publisher):
-    """A block the recorder cannot rebuild is left out of the reply, and a
-    consumer following the live stream keeps going."""
-    pub, port, _ = publisher
-    c = client(port)
-    try:
-        c.bootstrap()
-        identity = c.publisher_id
-        publish(pub, [stored([1], medium="CPU"), stored([2])])
-        reply = request(port)
-        assert int.from_bytes(reply[0], "big", signed=True) >= 0
-        assert reply[1] == identity == pub._snapshot_recorder.publisher_id
-        events = (
-            event
-            for chunk in reply[2:]
-            for event in msgspec.msgpack.decode(chunk, type=KVEventBatch).events
-        )
-        assert counts(events) == Counter({("GPU", None, 2): 1})
-        target = pub._buffer[-1][0] + 1
-        while c.next_seq < target:
-            c.poll()
-        assert c.ready and c.publisher_id == identity
-    finally:
-        c.close()
-
-
-@pytest.mark.parametrize(
-    "limit", ["snapshot_max_blocks", "snapshot_max_response_bytes"]
-)
-def test_configured_budget_fails_closed(random_port, limit):
-    config = KVEventsConfig(
-        enable_kv_cache_events=True,
-        endpoint=f"inproc://snapshot-live-{random_port}",
-        snapshot_endpoint=f"inproc://snapshot-state-{random_port}",
-        **{limit: 1},
-    )
-    pub = EventPublisherFactory.create(config)
-    try:
-        resolved = pub.get_publisher_config()
-        assert isinstance(resolved, KVEventsConfig)
-        assert getattr(resolved, limit) == 1
-        publish(pub, [stored([1, 2])])
-        reply = request((resolved.endpoint, resolved.snapshot_endpoint))
-        assert int.from_bytes(reply[0], "big", signed=True) == -2
-        assert len(reply) == 2
-    finally:
-        pub.shutdown()
-
-
-def test_concurrent_requests(publisher):
-    from concurrent.futures import ThreadPoolExecutor
-
-    pub, port, _ = publisher
-    publish(pub, [stored([1, 2, 3])])
-    with ThreadPoolExecutor(max_workers=8) as executor:
-        replies = list(executor.map(lambda _: request(port), range(32)))
-    for reply in replies:
-        assert int.from_bytes(reply[0], "big", signed=True) >= 0
-        events = (
-            event
-            for chunk in reply[2:]
-            for event in msgspec.msgpack.decode(chunk, type=KVEventBatch).events
-        )
-        assert counts(events) == Counter({("GPU", None, h): 1 for h in (1, 2, 3)})
-
-
-def test_data_parallel_rank_offsets_and_tags(random_port):
-    live = f"inproc://snapshot-live-{random_port}"
-    snapshot = f"inproc://snapshot-state-{random_port}"
-    pub = ZmqEventPublisher(2, endpoint=live, snapshot_endpoint=snapshot)
-    try:
-        config = pub.get_publisher_config()
-        assert isinstance(config, KVEventsConfig)
-        assert config.snapshot_endpoint == snapshot + "_dp2"
-        publish(pub, [stored([1])])
-        reply = request((config.endpoint, config.snapshot_endpoint))
-        assert pub._snapshot_recorder is not None
-        assert reply[1] == pub._snapshot_recorder.publisher_id
-        assert (
-            msgspec.msgpack.decode(reply[2], type=KVEventBatch).data_parallel_rank == 2
-        )
-    finally:
-        pub.shutdown()
-
-
-def test_replay_carries_publisher_identity(random_port):
-    pub = ZmqEventPublisher(
-        0,
-        endpoint=f"inproc://snapshot-live-{random_port}",
-        replay_endpoint=f"inproc://snapshot-replay-{random_port}",
-        snapshot_endpoint=f"inproc://snapshot-state-{random_port}",
-    )
-    try:
-        publish(pub, [stored([1])])
-        with zmq.Context.instance().socket(zmq.DEALER) as replay:
-            replay.setsockopt(zmq.LINGER, 0)
-            replay.connect(pub.get_publisher_config().replay_endpoint)
-            replay.send_multipart([b"", (0).to_bytes(8, "big")])
-            assert replay.poll(2000)
-            frames = replay.recv_multipart()
-            assert frames[2] == (0).to_bytes(8, "big")
-            replayed = msgspec.msgpack.decode(frames[3], type=IdentifiedKVEventBatch)
-            assert pub._snapshot_recorder is not None
-            assert replayed.publisher_id == pub._snapshot_recorder.publisher_id
-    finally:
-        pub.shutdown()
-
-
-@pytest.mark.parametrize("snapshots", [False, True])
-def test_live_frames_keep_the_existing_format(random_port, snapshots):
-    """Sequence frames stay 8 bytes and a `KVEventBatch` decoder reads every
-    payload. Without snapshots the payload has no identity element."""
-    live = f"inproc://snapshot-live-{random_port}"
-    pub = ZmqEventPublisher(
-        0,
-        endpoint=live,
-        snapshot_endpoint=f"inproc://snapshot-state-{random_port}"
-        if snapshots
-        else None,
-    )
-    try:
-        with zmq.Context.instance().socket(zmq.SUB) as sub:
-            sub.setsockopt(zmq.SUBSCRIBE, b"")
-            sub.connect(live)
-            time.sleep(0.1)
-            publish(pub, [stored([1])])
-            assert sub.poll(2000)
-            _, seq, payload = sub.recv_multipart()
-        assert len(seq) == 8
-        decoded = msgspec.msgpack.decode(payload, type=KVEventBatch)
-        assert counts(decoded.events) == Counter({("GPU", None, 1): 1})
-        assert len(msgspec.msgpack.decode(payload)) == (4 if snapshots else 3)
-    finally:
-        pub.shutdown()
-
-
-def test_malformed_request_is_ignored(publisher):
-    pub, endpoints, _ = publisher
-    with zmq.Context.instance().socket(zmq.DEALER) as dealer:
-        dealer.setsockopt(zmq.LINGER, 0)
-        dealer.connect(endpoints[1])
-        dealer.send(b"snapshot")  # no empty delimiter
-        dealer.send_multipart([b"", b"replay"])
-        assert not dealer.poll(300)
-    assert int.from_bytes(request(endpoints)[0], "big", signed=True) == -1
+    assert [seq for seq, _ in idle_recorder._inbox.queue] == [2]
 
 
 def test_drain_takes_finite_cut(idle_recorder, monkeypatch):
     empty = batch([])
-    idle_recorder.record(0, empty)
+    idle_recorder.record(1, empty)
     snapshot = idle_recorder._snapshot
     apply = snapshot.apply
 
     def replenishing(events):
-        idle_recorder.record(1, empty)
+        idle_recorder.record(2, empty)
         apply(events)
 
     monkeypatch.setattr(snapshot, "apply", replenishing)
     idle_recorder._drain()
-    assert idle_recorder._seq == 0
-    assert [seq for seq, _ in idle_recorder._inbox.queue] == [1]
+    assert idle_recorder._seq == 1
+    assert [seq for seq, _ in idle_recorder._inbox.queue] == [2]
 
 
 def test_midstream_bootstrap_converges(publisher):
-    pub, port, _ = publisher
+    pub, endpoints, _ = publisher
     batches = list(random_batches(0, 600))
     expected: Counter = Counter()
     for events in batches:
@@ -1128,14 +1147,13 @@ def test_midstream_bootstrap_converges(publisher):
             time.sleep(0.001)
 
     producer = threading.Thread(target=produce)
-    c = client(port)
+    c = client(endpoints)
     producer.start()
     try:
         time.sleep(0.1)
         _, payloads = c.bootstrap()
         producer.join()
-        target = pub._buffer[-1][0] + 1
-        while c.next_seq < target:
+        while c.next_seq <= len(batches):
             payload = c.poll()
             if payload is not None:
                 payloads.append(payload)
@@ -1149,32 +1167,32 @@ def test_midstream_bootstrap_converges(publisher):
         c.close()
 
 
-def test_gap_requires_fresh_snapshot(publisher):
-    pub, port, _ = publisher
-    c = client(port)
+def test_heartbeat_exposes_lost_final_batch(publisher):
+    pub, endpoints, _ = publisher
+    c = client(endpoints)
     try:
         c.bootstrap()
         publish(pub, [stored([1])])
         assert c.sub.poll(2000)
         c.sub.recv_multipart()  # lose the last data batch
         with pytest.raises(ResyncRequired, match="gap"):
-            # The idle heartbeat exposes the lost tail.
             while True:
                 c.poll(2000)
         assert not c.ready
         _, payloads = c.bootstrap()
-        assert counts(
+        events = [
             e
             for p in payloads
             for e in msgspec.msgpack.decode(p, type=KVEventBatch).events
-        ) == Counter({("GPU", None, 1): 1})
+        ]
+        assert counts(events) == Counter({("GPU", None, 1): 1})
     finally:
         c.close()
 
 
 def test_restart_changes_epoch(publisher):
-    pub, port, create = publisher
-    c = client(port)
+    pub, endpoints, create = publisher
+    c = client(endpoints)
     replacement = None
     try:
         c.bootstrap()
